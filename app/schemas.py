@@ -140,6 +140,13 @@ class BatchSummary(BaseModel):
     pending_count: int
 
 
+class ReissuableBatch(BaseModel):
+    """One row of the 补发 queue: batch id + tags it can newly issue now."""
+
+    batch_id: int
+    reissuable_count: int
+
+
 class IssueResult(BaseModel):
     batch_id: int
     matchable: bool

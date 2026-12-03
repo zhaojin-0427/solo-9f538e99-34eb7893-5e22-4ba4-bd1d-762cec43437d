@@ -22,8 +22,8 @@ by the corrected evidence.
 
 from __future__ import annotations
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from .matching import Analysis, analyze
@@ -37,6 +37,7 @@ from .schemas import (
     IssueResult,
     PieceOut,
     PiecePatch,
+    ReissuableBatch,
     RemeasureResult,
     RevealResult,
     SlotOut,
@@ -343,6 +344,130 @@ def list_batches(session: Session) -> list[BatchSummary]:
         batch_summary(session, b)
         for b in session.scalars(select(Batch).order_by(Batch.id))
     ]
+
+
+# --------------------------------------------------------------------------- #
+# 补发 queue (read-only)
+# --------------------------------------------------------------------------- #
+
+
+def _read_booked_snapshot(session: Session) -> list[tuple]:
+    """Read every table the queue needs inside one SQLite read transaction.
+
+    ``pysqlite`` only opens a transaction before DML, so a plain SELECT would
+    autocommit and each statement could see a different state while other
+    workstations write.  ``BEGIN`` makes the whole read one consistent
+    snapshot, and ``COMMIT`` releases the shared lock before the CPU-bound
+    matching starts.  Non-SQLite databases fall back to the session's normal
+    transaction handling.
+    """
+    is_sqlite = session.get_bind().dialect.name == "sqlite"
+    explicit_tx = is_sqlite and not session.in_transaction()
+    if explicit_tx:
+        session.execute(text("BEGIN"))
+    try:
+        batch_rows = session.execute(
+            select(Batch.id, Batch.tolerance_mm).order_by(Batch.id)
+        ).all()
+        piece_rows = session.execute(
+            select(
+                Piece.id, Piece.batch_id, Piece.temp_no, Piece.length_a, Piece.length_b
+            ).order_by(Piece.id)
+        ).all()
+        slot_rows = session.execute(
+            select(
+                Slot.id, Slot.batch_id, Slot.slot_no, Slot.length_a, Slot.length_b
+            ).order_by(Slot.id)
+        ).all()
+        # 已揭签史不参与清单：只有 issued / pending 占用裁片与片位。
+        active_rows = session.execute(
+            select(Tag.batch_id, Tag.piece_id, Tag.slot_id)
+            .where(Tag.status.in_(ACTIVE_STATUSES))
+            .order_by(Tag.id)
+        ).all()
+    except OperationalError:
+        if explicit_tx:
+            session.rollback()
+        raise
+    if explicit_tx:
+        session.commit()  # end the read transaction; snapshot stays in memory
+    else:
+        session.rollback()
+    return batch_rows, piece_rows, slot_rows, active_rows
+
+
+def reissuable_batches(session: Session, limit: int) -> list[ReissuableBatch]:
+    """List batches that could newly issue tags right now, biggest first.
+
+    The whole list is derived from **one** read snapshot of the booked state:
+    dimensions, tolerances and live (``issued``/``pending``) reservations are
+    read together, the read transaction is released, and only then does the
+    CPU-bound matching run.  Revealed tags are never loaded, so they cannot
+    reserve anything.  Workstations remain free to call remeasure / issue /
+    reveal while the queue is being computed.
+
+    A batch is skipped without running the matching when every piece or every
+    slot already holds a live tag: no new tag could be issued anyway.
+
+    The count is exactly what ``_issue_pass`` would newly issue for that batch
+    — forced pairings whose piece and slot are both free.  A ``pending`` tag
+    keeps reserving both, so it blocks a re-issue until physically revealed.
+    """
+    batch_rows, piece_rows, slot_rows, active_rows = _read_booked_snapshot(session)
+
+    pieces_by_batch: dict[int, list[MPiece]] = {}
+    for row in piece_rows:
+        pieces_by_batch.setdefault(row.batch_id, []).append(
+            MPiece(
+                id=row.id,
+                temp_no=row.temp_no,
+                length_a=row.length_a,
+                length_b=row.length_b,
+            )
+        )
+    slots_by_batch: dict[int, list[MSlot]] = {}
+    for row in slot_rows:
+        slots_by_batch.setdefault(row.batch_id, []).append(
+            MSlot(
+                id=row.id,
+                slot_no=row.slot_no,
+                length_a=row.length_a,
+                length_b=row.length_b,
+            )
+        )
+    active_by_batch: dict[int, list[tuple[int, int]]] = {}
+    for row in active_rows:
+        active_by_batch.setdefault(row.batch_id, []).append(
+            (row.piece_id, row.slot_id)
+        )
+
+    queue: list[ReissuableBatch] = []
+    for batch_id, tolerance_mm in batch_rows:
+        pieces = pieces_by_batch.get(batch_id, [])
+        slots = slots_by_batch.get(batch_id, [])
+        active = active_by_batch.get(batch_id, [])
+        reserved_pieces = {piece_id for piece_id, _ in active}
+        reserved_slots = {slot_id for _, slot_id in active}
+        if not pieces or not slots:
+            continue
+        # 裁片或片位已占满：当次不可能新发签，免做配对。
+        if len(reserved_pieces) >= len(pieces) or len(reserved_slots) >= len(slots):
+            continue
+        analysis = analyze(pieces, slots, tolerance_mm)
+        if not analysis.matchable:
+            continue  # 停发
+        count = sum(
+            1
+            for pi, si in analysis.forced.items()
+            if pieces[pi].id not in reserved_pieces
+            and slots[si].id not in reserved_slots
+        )
+        if count:
+            queue.append(ReissuableBatch(batch_id=batch_id, reissuable_count=count))
+
+    # 补发签多的批次优先；同数按批次号升序；最后截取上限。
+    queue.sort(key=lambda item: (-item.reissuable_count, item.batch_id))
+    return queue[:limit]
 
 
 # --------------------------------------------------------------------------- #

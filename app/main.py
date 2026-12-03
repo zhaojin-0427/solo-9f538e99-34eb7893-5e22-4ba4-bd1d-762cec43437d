@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,7 @@ from .schemas import (
     BatchSummary,
     IssueResult,
     PiecePatch,
+    ReissuableBatch,
     RemeasureResult,
     RevealRequest,
     RevealResult,
@@ -148,8 +149,41 @@ def create_batch(payload: BatchCreate, db: Annotated[Session, Depends(get_db)]) 
     return services.create_batch(db, payload)
 
 
-@app.get("/batches", response_model=list[BatchSummary], tags=["补签"], summary="列出批次")
-def list_batches(db: Annotated[Session, Depends(get_db)]) -> list[BatchSummary]:
+@app.get(
+    "/batches",
+    response_model=list[BatchSummary] | list[ReissuableBatch],
+    tags=["补签"],
+    summary="列出批次；reissuable=true 时改列可补发清单",
+)
+def list_batches(
+    db: Annotated[Session, Depends(get_db)],
+    reissuable: Annotated[
+        bool,
+        Query(
+            description=(
+                "true 时只列可补发批次，每行含批次号与当次可新发签数；"
+                "false/缺省返回原有批次汇总"
+            )
+        ),
+    ] = False,
+    limit: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=50,
+            description="可补发清单的返回条数上限（1..50，默认 50）",
+        ),
+    ] = 50,
+) -> list[BatchSummary] | list[ReissuableBatch]:
+    """不带筛选时返回原有批次汇总；``reissuable=true`` 时返回补发清单。
+
+    补发清单只含当次能新发签的批次，按可补发数从多到少排、同数按批次号升序，
+    最多返回 ``limit`` 条。整份清单取自同一份已入账状态快照；待揭签占着的
+    裁片或片位不算可补发；已揭签历史不参与；裁片或片位已占满的批次免做配对。
+    清单只读取，计算期间其他工作台仍可提交复测、发签与揭签。
+    """
+    if reissuable:
+        return services.reissuable_batches(db, limit)
     return services.list_batches(db)
 
 

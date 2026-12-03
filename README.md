@@ -17,6 +17,7 @@
 | 待揭仍占用裁片和片位 | 发签跳过被 `issued/pending` 占用的片位 |
 | 确认揭掉才释放 | `POST /tags/{id}/reveal` 必须 `confirm: true` |
 | SQLite 存尺寸与签状态 | `batches/pieces/slots/tags` 四表，签状态 `issued/pending/revealed` |
+| 交班补发清单 | `GET /batches?reissuable=true&limit=1..50`，只读，便携同快照计算 |
 | Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`，数据卷 `/data` |
 
 ## 运行
@@ -45,17 +46,34 @@ PYTHONPATH=. uvicorn app.main:app --reload
    `POST /tags/{tag_id}/reveal`，body `{"confirm": true}` — 揭签并释放裁片与片位。
 5. 再次 `PATCH` 把 `T-02` 的 `length_b` 改回 `102`，再 `POST /batches/{batch_id}/issue` —
    被释放的裁片重新拿到新签。
+6. `GET /batches?reissuable=true` — 交班补发清单：只列当次能新发签的批次号与
+   可补发数，可补发多的在前、同数按批次号升序；`limit` 取 1..50（默认 50）。
+   第 4 步揭签后此清单仍为空（`T-01` 的待揭签还占着裁片/片位）；
+   `POST /issue` 补发掉 `T-02` 后再查，该批次随即从清单消失。
+   不带 `reissuable` 时仍返回原有的批次汇总列表。
 
 接口一览：
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | POST | `/batches` | 录入裁片与片位（录入即发签） |
-| GET | `/batches` / `/batches/{id}` | 批次列表 / 详情 |
+| GET | `/batches` | 批次汇总；`reissuable=true` 时改列可补发清单 |
+| GET | `/batches/{id}` | 批次详情 |
 | GET | `/batches/{id}/analysis` | 整批配法分析 |
 | POST | `/batches/{id}/issue` | 按入账尺寸发签（可重复调用） |
 | PATCH | `/batches/{id}/pieces/{piece_id}` | 复测更正尺寸 |
 | POST | `/tags/{tag_id}/reveal` | 确认揭签并释放 |
+
+### 可补发清单（交班用）
+
+- `GET /batches?reissuable=true&limit=N`，`N` 为 1..50，默认 50，越界 422。
+- 每行只有 `batch_id` 和 `reissuable_count`，按数量降序、同数按批次号升序截取。
+- 数的是**当次**能新发的签：整批仍可完全匹配，且强制配对的裁片与片位都未被
+  `issued/pending` 占用。待揭签占着的裁片或片位不算可补发。
+- 整份清单由**一份只读快照**算出（批次、裁片、片位、未揭签一次读完即释放读事务，
+  再做纯匹配计算），计算期间复测/发签/揭签可继续提交，单次响应内部自洽。
+- 只读：不改任何签状态，也不产生降级；已揭签史不参与占用判断。
+- 裁片或片位已全被占用、或批次尚无裁片/片位时直接跳过，免做配对。
 
 ## 测试
 
@@ -65,7 +83,9 @@ python3 -m pytest -q       # pytest.ini 已设置 pythonpath，无需额外环�
 
 `tests/test_api.py` 覆盖：录入校验（40 上限、数量相等、临时号唯一、拒绝小数）、
 强制配对与暴力枚举对拍、停发、复测降级/保持、揭签确认与重复揭签、
-揭签释放后补发、待揭签占用不被重复发签、演示批次全流程、OpenAPI `/docs` 可用性。
+揭签释放后补发、待揭签占用不被重复发签、演示批次全流程、OpenAPI `/docs` 可用性，
+以及可补发清单（排序与截取、`limit` 边界、待揭占用、已揭史不重复计数、
+占满批次免配对、只读性、快照一致性、与 `POST /issue` 实际补发数对拍）。
 
 ## 设计要点
 
